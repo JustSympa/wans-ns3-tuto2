@@ -1,21 +1,3 @@
-/*
- * Two nodes separated by a router with static routing
- *
- * Network Topology:
- *
- *   Network 1 (10.1.1.0/24)          Network 2 (10.1.2.0/24)
- *
- *   n0 -------------------- n1 (Router) -------------------- n2
- *      point-to-point                    point-to-point
- *      5Mbps, 2ms                        5Mbps, 2ms
- *
- * - n0 is on network 10.1.1.0/24 (IP: 10.1.1.1)
- * - n1 is the router with two interfaces:
- *     - Interface 1: 10.1.1.2 (connected to n0)
- *     - Interface 2: 10.1.2.1 (connected to n2)
- * - n2 is on network 10.1.2.0/24 (IP: 10.1.2.2)
- * - Static routes configured on n0 and n2 to reach each other through n1
- */
 
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
@@ -23,18 +5,32 @@
 #include "ns3/mobility-module.h"
 #include "ns3/netanim-module.h"
 #include "ns3/network-module.h"
+#include "ns3/olsr-helper.h"
 #include "ns3/point-to-point-module.h"
+#include "ns3/flow-monitor-module.h"
 
 using namespace ns3;
 
-NS_LOG_COMPONENT_DEFINE("TwoNodesWithRouter");
+NS_LOG_COMPONENT_DEFINE("TriangularWAN");
 
 int
 main(int argc, char* argv[])
 {
+    bool is_olsr = false;
+    bool is_ospf = false;
+    bool is_pcap = false;
+    bool is_flow = false;
+
     // Enable logging
     LogComponentEnable("UdpEchoClientApplication", LOG_LEVEL_INFO);
     LogComponentEnable("UdpEchoServerApplication", LOG_LEVEL_INFO);
+
+    CommandLine cmd;
+    cmd.AddValue("olsr", "Enable dynamic routing with OLSR", is_olsr);
+    cmd.AddValue("ospf", "Enable dynamic routing close to OSPF", is_ospf);
+    cmd.AddValue("pcap", "Enable PCAP tracing on all devices for Wireshark analysis", is_pcap);
+    cmd.AddValue("flow", "Save Packet Flow on external file", is_flow);
+    cmd.Parse(argc, argv);
 
     // Create three nodes: n0 (HQ), n1 (BR), n2 (DC)
     NodeContainer nodes;
@@ -50,16 +46,13 @@ main(int argc, char* argv[])
     p2p.SetChannelAttribute("Delay", StringValue("2ms"));
 
     // Link 1: HQ <-> BR (Network 1)
-    NodeContainer link1Nodes(n0, n1);
-    NetDeviceContainer link1Devices = p2p.Install(link1Nodes);
+    NetDeviceContainer link1Devices = p2p.Install(n0, n1);
+
+    // Link 2: HQ <-> DC (Network 2)
+    NetDeviceContainer link2Devices = p2p.Install(n0, n2);
 
     // Link 2: BR <-> DC (Network 2)
-    NodeContainer link2Nodes(n1, n2);
-    NetDeviceContainer link2Devices = p2p.Install(link2Nodes);
-
-    // Link 2: DC <-> HQ (Network 2)
-    NodeContainer link3Nodes(n2, n0);
-    NetDeviceContainer link3Devices = p2p.Install(link3Nodes);
+    NetDeviceContainer link3Devices = p2p.Install(n1, n2);
 
     // Install mobility model to keep nodes at fixed positions
     MobilityHelper mobility;
@@ -72,9 +65,9 @@ main(int argc, char* argv[])
     Ptr<MobilityModel> mob2 = n2->GetObject<MobilityModel>();
 
     // Triangle layout: HQ at top, BR and DC at bottom corners
-    mob0->SetPosition(Vector(10.0, 2.0, 0.0));  // HQ top-center
-    mob1->SetPosition(Vector(5.0, 15.0, 0.0));  // BR bottom-left
-    mob2->SetPosition(Vector(15.0, 15.0, 0.0)); // DC bottom-right
+    mob0->SetPosition(Vector(10.0, 2.0, 0.0));  // top-center
+    mob1->SetPosition(Vector(5.0, 15.0, 0.0));  // bottom-left
+    mob2->SetPosition(Vector(15.0, 15.0, 0.0)); // bottom-right
 
     // Install Internet stack on all nodes
     InternetStackHelper stack;
@@ -84,103 +77,82 @@ main(int argc, char* argv[])
     Ipv4AddressHelper address1;
     address1.SetBase("10.1.1.0", "255.255.255.0");
     Ipv4InterfaceContainer interfaces1 = address1.Assign(link1Devices);
-    // HQ = 10.1.1.1
-    // BR = 10.1.1.2
+    // HQ = 10.1.1.1    BR = 10.1.1.2
 
     // Assign IP addresses to Network 2 (10.1.2.0/24)
     Ipv4AddressHelper address2;
     address2.SetBase("10.1.2.0", "255.255.255.0");
     Ipv4InterfaceContainer interfaces2 = address2.Assign(link2Devices);
-    // BR = 10.1.2.1
-    // DC = 10.1.2.2
+    // HQ = 10.1.2.1    DC = 10.1.2.2
 
     // Assign IP addresses to Network 3 (10.1.3.0/24)
     Ipv4AddressHelper address3;
     address3.SetBase("10.1.3.0", "255.255.255.0");
     Ipv4InterfaceContainer interfaces3 = address3.Assign(link3Devices);
-    // DC = 10.1.3.1
-    // HQ = 10.1.3.2
+    // BR = 10.1.3.1    DC = 10.1.3.2
 
-    // *** Configure Static Routing ***
+    // *** Configure Routing ***
 
     // Enable IP forwarding
-    n0->GetObject<Ipv4>()->SetAttribute("IpForward", BooleanValue(true));
-    n1->GetObject<Ipv4>()->SetAttribute("IpForward", BooleanValue(true));
-    n2->GetObject<Ipv4>()->SetAttribute("IpForward", BooleanValue(true));
+    for(u_int32_t i = 0; i < 3; i++) nodes.Get(i)->GetObject<Ipv4>()->SetAttribute("IpForward", BooleanValue(true));
 
-    // Get static routing protocol helper
-    Ipv4StaticRoutingHelper staticRoutingHelper;
+    if(is_olsr) {
+        InternetStackHelper stack;
+        OlsrHelper olsr;
+        stack.SetRoutingHelper(olsr);
+        stack.Install(nodes);
 
-    // Configure routing on HQ
-    Ptr<Ipv4StaticRouting> staticRoutingN0 = staticRoutingHelper.GetStaticRouting(n0->GetObject<Ipv4>());
-    // Direct Link to DC
-    staticRoutingN0->AddNetworkRouteTo(
-        Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.1"), 1, 1
-    );
-    // Backup Link to DC
-    staticRoutingN0->AddNetworkRouteTo(
-        Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.2"), 1, 10
-    );
-    // Direct Link to BR
-    staticRoutingN0->AddNetworkRouteTo(
-        Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.2"), 1, 1
-    );
-    // Backup link to BR
-    staticRoutingN0->AddNetworkRouteTo(
-        Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.1"), 1, 10
-    );
+        // Print routing tables for verification
+        Ptr<OutputStreamWrapper> routingStream =
+            Create<OutputStreamWrapper>("output/exercise1/olsr.routes", std::ios::out);
+        olsr.PrintRoutingTableAllAt(Seconds(1.0), routingStream);
+    }
+    else if(is_ospf) {
+        Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+        Ptr<OutputStreamWrapper> routingStream =
+            Create<OutputStreamWrapper>("output/exercise1/ospf.routes", std::ios::out);
+        Ipv4GlobalRoutingHelper::PrintRoutingTableAllAt(Seconds(1.0), routingStream);
+    }
+    else {
+        // Get static routing protocol helper
+        Ipv4StaticRoutingHelper staticRoutingHelper;
 
-    // Configure routing on BR
-    Ptr<Ipv4StaticRouting> staticRoutingN1 = staticRoutingHelper.GetStaticRouting(n1->GetObject<Ipv4>());
-    // Direct Link to DC
-    staticRoutingN1->AddNetworkRouteTo(
-        Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.2"), 1, 1
-    );
-    // Backup Link to DC
-    staticRoutingN1->AddNetworkRouteTo(
-        Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.1"), 1, 10
-    );
-    // Direct Link to HQ
-    staticRoutingN1->AddNetworkRouteTo(
-        Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.1"), 1, 1
-    );
-    // Backup link to HQ
-    staticRoutingN1->AddNetworkRouteTo(
-        Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.2"), 1, 10
-    );
+        // Configure routing on HQ
+        Ptr<Ipv4StaticRouting> staticRoutingN0 = staticRoutingHelper.GetStaticRouting(n0->GetObject<Ipv4>());
+        Ptr<Ipv4StaticRouting> staticRoutingN1 = staticRoutingHelper.GetStaticRouting(n1->GetObject<Ipv4>());
+        Ptr<Ipv4StaticRouting> staticRoutingN2 = staticRoutingHelper.GetStaticRouting(n2->GetObject<Ipv4>());
+        // HQ: Primary direct to DC (metric 1), backup via Branch (metric 10)
+        staticRoutingN0->AddNetworkRouteTo(Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.2"), 2, 1);
+        staticRoutingN0->AddNetworkRouteTo(Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.2"), 1, 10);
+        staticRoutingN0->AddNetworkRouteTo(Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.2"), 1, 1);
+        // Branch: Forward between HQ and DC
+        staticRoutingN1->AddNetworkRouteTo(Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.2"), 2, 1);
+        staticRoutingN1->AddNetworkRouteTo(Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.1"), 1, 10);
+        staticRoutingN1->AddNetworkRouteTo(Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.1.1"), 1, 1);
+        // DC: Primary direct to HQ (metric 1), backup via Branch (metric 10)
+        staticRoutingN2->AddNetworkRouteTo(Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.1"), 1, 1);
+        staticRoutingN2->AddNetworkRouteTo(Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.1"), 2, 10);
+        staticRoutingN2->AddNetworkRouteTo(Ipv4Address("10.1.1.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.1"), 1, 1);
 
-    // Configure routing on DC
-    Ptr<Ipv4StaticRouting> staticRoutingN2 = staticRoutingHelper.GetStaticRouting(n2->GetObject<Ipv4>());
-    // Direct Link to HQ
-    staticRoutingN2->AddNetworkRouteTo(
-        Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.2"), 1, 1
-    );
-    // Backup Link to HQ
-    staticRoutingN2->AddNetworkRouteTo(
-        Ipv4Address("10.1.3.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.1"), 1, 10
-    );
-    // Direct Link to BR
-    staticRoutingN2->AddNetworkRouteTo(
-        Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.2.1"), 1, 1
-    );
-    // Backup link to BR
-    staticRoutingN2->AddNetworkRouteTo(
-        Ipv4Address("10.1.2.0"), Ipv4Mask("255.255.255.0"), Ipv4Address("10.1.3.2"), 1, 10
-    );
-
-    // Print routing tables for verification
-    Ptr<OutputStreamWrapper> routingStream =
-        Create<OutputStreamWrapper>("output/exercise1.routes", std::ios::out);
-    staticRoutingHelper.PrintRoutingTableAllAt(Seconds(1.0), routingStream);
+        // Print routing tables for verification
+        Ptr<OutputStreamWrapper> routingStream =
+            Create<OutputStreamWrapper>("output/exercise1/static.routes", std::ios::out);
+        staticRoutingHelper.PrintRoutingTableAllAt(Seconds(1.0), routingStream);
+    }
 
     std::cout << "\n=== Network Configuration ===\n";
     std::cout << "Node 0 (HQ) Interface 1: " << interfaces1.GetAddress(0) << " (Network 1)\n";
-    std::cout << "Node 0 (HQ) Interface 2: " << interfaces3.GetAddress(1) << " (Network 3)\n";
+    std::cout << "Node 0 (HQ) Interface 2: " << interfaces2.GetAddress(0) << " (Network 3)\n";
     std::cout << "Node 1 (BR) Interface 1: " << interfaces1.GetAddress(1) << " (Network 1)\n";
-    std::cout << "Node 1 (BR) Interface 2: " << interfaces2.GetAddress(0) << " (Network 2)\n";
+    std::cout << "Node 1 (BR) Interface 2: " << interfaces3.GetAddress(0) << " (Network 2)\n";
     std::cout << "Node 2 (DC) Interface 1: " << interfaces2.GetAddress(1) << " (Network 2)\n";
-    std::cout << "Node 2 (DC) Interface 2: " << interfaces3.GetAddress(0) << " (Network 3)\n";
+    std::cout << "Node 2 (DC) Interface 2: " << interfaces3.GetAddress(1) << " (Network 3)\n";
     std::cout << "=============================\n\n";
+
+    p2p.EnablePcap("branch-traffic", nodes.Get(1)->GetDevice(0), true);
+    p2p.EnablePcap("branch-traffic", nodes.Get(1)->GetDevice(1), true);
+    FlowMonitorHelper flowmon;
+    Ptr<FlowMonitor> monitor = flowmon.InstallAll();
 
     // Create UDP Echo Server on n2 (10.1.2.2)
     uint16_t port = 9;
@@ -190,8 +162,8 @@ main(int argc, char* argv[])
     serverApps.Stop(Seconds(10.0));
 
     // Create UDP Echo Client on n0 targeting n2's IP address
-    UdpEchoClientHelper echoClient(interfaces3.GetAddress(0), port); // Server's IP on Network 2
-    echoClient.SetAttribute("MaxPackets", UintegerValue(3));
+    UdpEchoClientHelper echoClient(interfaces2.GetAddress(1), port); // Server's IP on Network 2
+    echoClient.SetAttribute("MaxPackets", UintegerValue(8));
     echoClient.SetAttribute("Interval", TimeValue(Seconds(1.0)));
     echoClient.SetAttribute("PacketSize", UintegerValue(1024));
 
@@ -201,18 +173,18 @@ main(int argc, char* argv[])
 
     // Schedule Link failure
     Simulator::Schedule(Seconds(4.0), &Ipv4::SetDown, n0->GetObject<Ipv4>(), 2);
-    Simulator::Schedule(Seconds(8.0), &Ipv4::SetDown, n2->GetObject<Ipv4>(), 2);
+    Simulator::Schedule(Seconds(8.0), &Ipv4::SetUp, n0->GetObject<Ipv4>(), 2);
 
     // *** NetAnim Configuration ***
-    AnimationInterface anim("output/exercise1.anim.xml");
+    AnimationInterface anim("output/exercise1/anim.xml");
 
     // Node positions are already set via MobilityModel above
     // NetAnim will automatically use the mobility model positions
 
     // Set node descriptions
-    anim.UpdateNodeDescription(n0, "HQ\n10.1.1.1 | 10.1.3.2");
-    anim.UpdateNodeDescription(n1, "BR\n10.1.1.2 | 10.1.2.1");
-    anim.UpdateNodeDescription(n2, "DC\n10.1.2.2 | 10.1.3.1");
+    anim.UpdateNodeDescription(n0, "HQ\n10.1.1.1 | 10.1.2.1");
+    anim.UpdateNodeDescription(n1, "BR\n10.1.1.2 | 10.1.3.1");
+    anim.UpdateNodeDescription(n2, "DC\n10.1.2.2 | 10.1.3.2");
 
     // Set node colors
     anim.UpdateNodeColor(n0, 0, 255, 0);   // Green for HQ
@@ -220,17 +192,28 @@ main(int argc, char* argv[])
     anim.UpdateNodeColor(n2, 0, 0, 255);   // Blue for DC
 
     // Enable PCAP tracing on all devices for Wireshark analysis
-    p2p.EnablePcapAll("output/exercise1");
+    if(is_pcap) p2p.EnablePcapAll("output/exercise1/packets");
 
     // Run simulation
     Simulator::Stop(Seconds(14.0));
     Simulator::Run();
     Simulator::Destroy();
 
+    // After simulation
+    monitor->CheckForLostPackets();
+    Ptr<Ipv4FlowClassifier> classifier = DynamicCast<Ipv4FlowClassifier>(flowmon.GetClassifier());
+
+    for (auto& flow : monitor->GetFlowStats()) {
+        double avgDelay = flow.second.delaySum.GetSeconds() / flow.second.rxPackets;
+        std::cout << "Avg Delay: " << avgDelay * 1000 << " ms\n"
+                << "Packets: " << flow.second.rxPackets << " received\n";
+    }
+    if(is_flow) monitor->SerializeToXmlFile("output/exercise1/flow.xml", true, false);
+
     std::cout << "\n=== Simulation Complete ===\n";
-    std::cout << "Animation trace saved to: scratch/router-static-routing.xml\n";
-    std::cout << "Routing tables saved to: scratch/router-static-routing.routes\n";
-    std::cout << "PCAP traces saved to: scratch/router-static-routing-*.pcap\n";
+    std::cout << "Animation trace saved to: output/exercise1/anim.xml\n";
+    std::cout << "Routing tables saved to: output/exercise1/*.routes\n";
+    if(is_pcap) std::cout << "PCAP traces saved to: output/exercise1/packets-*.pcap\n";
     std::cout << "Open the XML file with NetAnim to visualize the simulation.\n";
 
     return 0;
