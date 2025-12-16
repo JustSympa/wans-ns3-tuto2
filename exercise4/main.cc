@@ -14,6 +14,16 @@ using namespace ns3;
 
 NS_LOG_COMPONENT_DEFINE("MultiHopWAN");
 
+void PrimaryPathTrace(Ptr<const Packet> packet) {
+    std::cout << "t=" << Simulator::Now().GetSeconds() 
+              << "s: Packet on PRIMARY path, size=" << packet->GetSize() << "\n";
+}
+
+void BackupPathTrace(Ptr<const Packet> packet) {
+    std::cout << "t=" << Simulator::Now().GetSeconds() 
+              << "s: Packet REROUTED to BACKUP path\n";
+}
+
 int
 main(int argc, char* argv[])
 {
@@ -151,7 +161,13 @@ main(int argc, char* argv[])
     anim.UpdateNodeColor(C, 0, 0, 255);   // Blue for DC
 
     // Enable PCAP tracing on all devices for Wireshark analysis
-    if(is_pcap) p2p.EnablePcapAll("output/exercise1/packets");
+    if(is_pcap) {
+        p2p.EnablePcapAll("output/exercise4/packets");
+        p2p.EnablePcap("output/exercise4/primary-path", link2Devices.Get(0), true);
+        p2p.EnablePcap("output/exercise4/backup-path", link3Devices.Get(0), true);
+        Config::Connect("/NodeList/1/DeviceList/2/MacTx", MakeCallback(&PrimaryPathTrace));
+        Config::Connect("/NodeList/1/DeviceList/3/MacTx", MakeCallback(&BackupPathTrace));
+    }
 
     // Schedule and Run simulation
     Simulator::Schedule(Seconds(5.0), &Ipv4::SetDown, A->GetObject<Ipv4>(), 2);
@@ -166,9 +182,20 @@ main(int argc, char* argv[])
     Ptr<Ipv4FlowClassifier> classifier = DynamicCast<Ipv4FlowClassifier>(flowmon.GetClassifier());
 
     for (auto& flow : monitor->GetFlowStats()) {
+        Ipv4FlowClassifier::FiveTuple t = classifier->FindFlow(flow.first);
+    
         double avgDelay = flow.second.delaySum.GetSeconds() / flow.second.rxPackets;
-        std::cout << "Avg Delay: " << avgDelay * 1000 << " ms\n"
-                << "Packets: " << flow.second.rxPackets << " received\n";
+        double lossRate = (flow.second.txPackets - flow.second.rxPackets) * 100.0 / 
+                        flow.second.txPackets;
+        
+        std::cout << "\nBanking Transaction Flow Analysis:\n"
+                << "  Source: " << t.sourceAddress << " → Dest: " << t.destinationAddress << "\n"
+                << "  Packets Sent: " << flow.second.txPackets << "\n"
+                << "  Packets Received: " << flow.second.rxPackets << "\n"
+                << "  Packet Loss: " << lossRate << "%\n"
+                << "  Avg E2E Delay: " << avgDelay * 1000 << " ms\n"
+                << "  Jitter: " << (flow.second.jitterSum.GetSeconds() / 
+                                    (flow.second.rxPackets - 1)) * 1000 << " ms\n";
     }
     if(is_flow) monitor->SerializeToXmlFile("output/exercise4/flow.xml", true, false);
 
